@@ -1,0 +1,9 @@
+# CodeRabbit config — https://docs.coderabbit.ai/getting-started/yaml-configuration
+language: en
+reviews:
+  auto_review:
+    enabled: true
+    drafts: false
+  finishing_touches:
+    autofix:
+      enabled: true

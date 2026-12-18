@@ -10,7 +10,7 @@ LANG_NATIVE_NAME: dict[str, str] = {
     "ru": "Русский",
     "en": "English",
 }
-ADMIN_COMMANDS = frozenset({"stats", "reindex", "resolve", "who"})
+ADMIN_COMMANDS = frozenset({"stats", "reindex", "resolve", "who", "reviews"})
 
 COMMAND_SPECS: dict[str, list[tuple[str, str]]] = {
     "ru": [
@@ -19,6 +19,7 @@ COMMAND_SPECS: dict[str, list[tuple[str, str]]] = {
         ("similar_people", "Похожие люди по #ichbin"),
         ("settings", "⚙️ Настройки"),
         ("stats", "Индекс и вопросы"),
+        ("reviews", "Оценки ответов"),
         ("reindex", "Обновить индекс"),
         ("resolve", "Имена участников"),
         ("who", "Имя по id"),
@@ -31,6 +32,7 @@ COMMAND_SPECS: dict[str, list[tuple[str, str]]] = {
         ("similar_people", "Similar people by #ichbin"),
         ("settings", "⚙️ Settings"),
         ("stats", "Index and questions"),
+        ("reviews", "Answer ratings"),
         ("reindex", "Rebuild recent index"),
         ("resolve", "Fix member names"),
         ("who", "Name from user id"),
@@ -50,6 +52,7 @@ T: dict[str, dict[str, str]] = {
         ),
         "help_admin": (
             "\nAdmins: /stats, /stats <a> <b> (terms in a–b% of messages), "
+            "/reviews, /reviews <n>, "
             "/reindex (recent), /reindex full, "
             "/resolve (names; retry/stop), /who <id>"
         ),
@@ -70,6 +73,40 @@ T: dict[str, dict[str, str]] = {
         "wrong_source": "Wrong source",
         "report_saved": "Wrong source reported.",
         "report_unavailable": "Only the asker can report a logged answer.",
+        "rate_answer": "Rate answer",
+        "rate_prompt": "How helpful was this answer? (0–5)",
+        "rate_comment_prompt": (
+            "Optional: reply with a comment for the admins. "
+            "Your comment is sent to them. By default the question and answer are included too."
+        ),
+        "rate_comment_received": "Comment saved — tap Submit when you're ready.",
+        "rate_submit": "Submit review",
+        "rate_submit_no_qa": "Submit without Q&A",
+        "rate_skip_comment": "Skip comment",
+        "rate_cancel": "Cancel",
+        "rate_thanks": "Thanks, your review was saved.",
+        "rate_unavailable": "Only the person who asked can rate this answer.",
+        "review_admin_dm_header": "Answer review #{query_id} · rating {rating}/5 · user {user_id}",
+        "review_admin_dm_comment": "Comment: {comment}",
+        "review_admin_dm_qa": "Q: {question}\n\nA: {answer}",
+        "review_admin_dm_no_qa": "(Question and answer omitted from this notification — see /reviews.)",
+        "review_source_hidden": (
+            "Question and answer hidden: this review draws on a chat you are not in."
+        ),
+        "reviews_empty": "No answer reviews yet.",
+        "reviews_header": "Reviews ({shown} shown, {total} total)",
+        "reviews_usage": "Usage: /reviews or /reviews <limit>",
+        "reviews_sent_private": "Review list sent to you in private chat.",
+        "reviews_dm_failed": (
+            "Could not DM the review list. Open a private chat with the bot "
+            "(/start) and run /reviews again."
+        ),
+        "reviews_notify_full": "admin DM: full Q&A",
+        "reviews_notify_rating_only": "admin DM: rating only",
+        "reviews_row_header": "#{review_id} · {ts} · user {user_id} · ★{rating} · {flag}",
+        "reviews_row_question": "Q: {question}",
+        "reviews_row_answer": "A: {answer}",
+        "reviews_row_comment": "Comment: {comment}",
         "extra_excerpts": "Also retrieved, not used for the answer ({n})",
         "admins_only": "Admins only.",
         "reindex_full": "Full reindex…",
@@ -230,6 +267,7 @@ T: dict[str, dict[str, str]] = {
         ),
         "help_admin": (
             "\nАдминам: /stats, /stats <a> <b> (слова в a–b% сообщений), "
+            "/reviews, /reviews <n>, "
             "/reindex (недавнее), /reindex full, "
             "/resolve (имена; retry/stop), /who <id>"
         ),
@@ -250,6 +288,40 @@ T: dict[str, dict[str, str]] = {
         "wrong_source": "Неверный источник",
         "report_saved": "Отметка сохранена.",
         "report_unavailable": "Отметить сохранённый ответ может только автор вопроса.",
+        "rate_answer": "Оценить ответ",
+        "rate_prompt": "Насколько полезен ответ? (0–5)",
+        "rate_comment_prompt": (
+            "По желанию ответьте комментарием для админов. "
+            "Комментарий им отправится. По умолчанию вместе с вопросом и ответом."
+        ),
+        "rate_comment_received": "Комментарий сохранён — нажмите «Отправить».",
+        "rate_submit": "Отправить",
+        "rate_submit_no_qa": "Без вопроса и ответа",
+        "rate_skip_comment": "Без комментария",
+        "rate_cancel": "Отмена",
+        "rate_thanks": "Спасибо, оценка сохранена.",
+        "rate_unavailable": "Оценить может только автор вопроса.",
+        "review_admin_dm_header": "Оценка ответа #{query_id} · {rating}/5 · пользователь {user_id}",
+        "review_admin_dm_comment": "Комментарий: {comment}",
+        "review_admin_dm_qa": "В: {question}\n\nО: {answer}",
+        "review_admin_dm_no_qa": "(Вопрос и ответ не включены в это уведомление — см. /reviews.)",
+        "review_source_hidden": (
+            "Вопрос и ответ скрыты: отзыв опирается на чат, в котором вас нет."
+        ),
+        "reviews_empty": "Оценок ответов пока нет.",
+        "reviews_header": "Оценки (показано {shown}, всего {total})",
+        "reviews_usage": "Использование: /reviews или /reviews <лимит>",
+        "reviews_sent_private": "Список оценок отправлен вам в личку.",
+        "reviews_dm_failed": (
+            "Не удалось отправить список в личку. Откройте чат с ботом (/start) "
+            "и снова выполните /reviews."
+        ),
+        "reviews_notify_full": "админам: с вопросом и ответом",
+        "reviews_notify_rating_only": "админам: только оценка",
+        "reviews_row_header": "#{review_id} · {ts} · user {user_id} · ★{rating} · {flag}",
+        "reviews_row_question": "В: {question}",
+        "reviews_row_answer": "О: {answer}",
+        "reviews_row_comment": "Комментарий: {comment}",
         "extra_excerpts": "Ещё из поиска, в ответ не вошло ({n})",
         "admins_only": "Только для админов.",
         "reindex_full": "Полная переиндексация…",

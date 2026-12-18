@@ -83,7 +83,10 @@ def test_wrong_source_button_and_callback(bot_module, monkeypatch, logging_enabl
             assert markup is None
             assert bot.conn.execute("SELECT COUNT(*) FROM query_log").fetchone()[0] == 0
             return
-        button = markup.inline_keyboard[0][0]
+        buttons = [
+            b for row in markup.inline_keyboard for b in row
+        ]
+        button = next(b for b in buttons if b.callback_data.startswith("miss:"))
         assert button.text == "Wrong source"
         assert await click(button, 13) == i18n.t("en", "report_unavailable")
         assert not db.retrieval_misses(bot.conn)
