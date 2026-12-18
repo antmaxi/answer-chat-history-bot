@@ -612,6 +612,10 @@ def _review_slot_allows_restore(key: tuple[int, int], payload: dict) -> bool:
     return current.get("draft_id") == payload.get("draft_id")
 
 
+def _telegram_markup_unchanged(exc: TelegramBadRequest) -> bool:
+    return "message is not modified" in str(exc).lower()
+
+
 async def _restore_review_controls(
     bot: Bot, chat_id: int, user_id: int, payload: dict
 ) -> bool:
@@ -634,8 +638,8 @@ async def _restore_review_controls(
                 reply_markup=markup,
             )
             answer_ok = True
-        except TelegramBadRequest:
-            answer_ok = False
+        except TelegramBadRequest as e:
+            answer_ok = _telegram_markup_unchanged(e)
     for field in ("prompt_message_id", "confirm_message_id"):
         mid = payload.get(field)
         if mid is None or (answer_mid is not None and int(mid) == int(answer_mid)):
