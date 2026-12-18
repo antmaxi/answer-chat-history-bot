@@ -33,6 +33,7 @@ def bot_module(monkeypatch):
     monkeypatch.setattr(config, "QUERY_LOG", True)
     monkeypatch.setattr(config, "ADMIN_USER_IDS", {99})
     monkeypatch.setattr(config, "TELEGRAM_CHAT_ID", -100123)
+    bot_pkg._pending_review.clear()
     yield bot_pkg
     conn.close()
 
@@ -60,7 +61,7 @@ def test_reviews_in_group_dms_admin_not_group(bot_module, monkeypatch):
 
     monkeypatch.setattr(bot, "_dm_admin", capture_dm)
     monkeypatch.setattr(bot, "_ensure_member", AsyncMock(return_value=True))
-    monkeypatch.setattr(bot, "_cancel_pending_ask", lambda m: None)
+    monkeypatch.setattr(bot, "_cancel_pending_ask", AsyncMock())
 
     group_message = SimpleNamespace(
         chat=SimpleNamespace(id=-100123, type=ChatType.SUPERGROUP),
@@ -79,4 +80,78 @@ def test_reviews_in_group_dms_admin_not_group(bot_module, monkeypatch):
     group_message.reply.assert_awaited_once()
     ack = group_message.reply.await_args.args[0]
     assert ack == i18n.t("en", "reviews_sent_private")
+
+
+def test_reviews_hide_source_the_admin_cannot_search(bot_module, monkeypatch):
+    bot = bot_module
+    monkeypatch.setattr(config, "SEARCH_CHAT_SCOPE", "all")
+    monkeypatch.setattr(config, "SEARCH_CHAT_ACCESS", "members")
+    monkeypatch.setattr(config, "TELEGRAM_CHAT_ID", -1001)
+    monkeypatch.setattr(config, "TELEGRAM_CHAT_IDS", [-1001, -1002])
+    monkeypatch.setattr(config, "ADMIN_USER_IDS", {99, 100})
+    qid = db.log_query(
+        bot.conn,
+        question="secret?",
+        chat_ids=[-1001, -1002],
+        window_ids=[1],
+        cited_ids=[],
+        latency_ms=1,
+        model="m",
+        user_id=12,
+        answer="SECRET",
+    )
+    assert qid is not None
+    assert db.save_review(
+        bot.conn,
+        query_id=qid,
+        user_id=12,
+        rating=5,
+        comment="note",
+        include_qa=True,
+        notify_admin_ids=[99, 100],
+    )
+
+    async def membership(telegram, uid, cid):
+        return uid == 100 and cid == -1002
+
+    monkeypatch.setattr(bot, "_user_in_chat", membership)
+    sent: list[tuple[int, str]] = []
+
+    async def capture_dm(telegram, uid, text):
+        sent.append((uid, text))
+        return True
+
+    monkeypatch.setattr(bot, "_dm_admin", capture_dm)
+    monkeypatch.setattr(bot, "_ensure_member", AsyncMock(return_value=True))
+    monkeypatch.setattr(bot, "_cancel_pending_ask", AsyncMock())
+
+    async def run():
+        await bot._flush_review_notifications(SimpleNamespace())
+        outsider = SimpleNamespace(
+            chat=SimpleNamespace(id=-1001, type=ChatType.PRIVATE),
+            from_user=SimpleNamespace(id=99),
+            reply=AsyncMock(),
+        )
+        insider = SimpleNamespace(
+            chat=SimpleNamespace(id=-1001, type=ChatType.PRIVATE),
+            from_user=SimpleNamespace(id=100),
+            reply=AsyncMock(),
+        )
+        command = SimpleNamespace(args="")
+        telegram = Bot("123:token", session=AsyncMock())
+        await bot.cmd_reviews(outsider, command, telegram)
+        await bot.cmd_reviews(insider, command, telegram)
+        return outsider, insider
+
+    outsider, insider = asyncio.run(run())
+    texts = {uid: text for uid, text in sent}
+    assert "SECRET" not in texts[99]
+    assert "not in" in texts[99]
+    assert "note" in texts[99]
+    assert "SECRET" in texts[100]
+    outsider_text = outsider.reply.await_args.args[0]
+    insider_text = insider.reply.await_args.args[0]
+    assert "SECRET" not in outsider_text
+    assert "not in" in outsider_text
+    assert "SECRET" in insider_text
 

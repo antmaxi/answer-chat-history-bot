@@ -90,6 +90,9 @@ T: dict[str, dict[str, str]] = {
         "review_admin_dm_comment": "Comment: {comment}",
         "review_admin_dm_qa": "Q: {question}\n\nA: {answer}",
         "review_admin_dm_no_qa": "(Question and answer omitted from this notification — see /reviews.)",
+        "review_source_hidden": (
+            "Question and answer hidden: this review draws on a chat you are not in."
+        ),
         "reviews_empty": "No answer reviews yet.",
         "reviews_header": "Reviews ({shown} shown, {total} total)",
         "reviews_usage": "Usage: /reviews or /reviews <limit>",
@@ -302,6 +305,9 @@ T: dict[str, dict[str, str]] = {
         "review_admin_dm_comment": "Комментарий: {comment}",
         "review_admin_dm_qa": "В: {question}\n\nО: {answer}",
         "review_admin_dm_no_qa": "(Вопрос и ответ не включены в это уведомление — см. /reviews.)",
+        "review_source_hidden": (
+            "Вопрос и ответ скрыты: отзыв опирается на чат, в котором вас нет."
+        ),
         "reviews_empty": "Оценок ответов пока нет.",
         "reviews_header": "Оценки (показано {shown}, всего {total})",
         "reviews_usage": "Использование: /reviews или /reviews <лимит>",

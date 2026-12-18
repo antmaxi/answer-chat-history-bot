@@ -95,3 +95,76 @@ def test_parse_reviews_limit():
     with pytest.raises(ValueError):
         reviews.parse_reviews_limit("nope")
 
+
+def test_format_admin_dm_hides_restricted_source():
+    hidden = reviews.format_admin_dm(
+        "en",
+        query_id=7,
+        user_id=3,
+        question="SecretQ",
+        answer="SecretA",
+        rating=4,
+        comment="nice",
+        include_qa=True,
+        hide_source=True,
+    )
+    assert "SecretQ" not in hidden
+    assert "SecretA" not in hidden
+    assert "nice" in hidden
+    assert "not in" in hidden
+
+
+def test_notification_queue_skips_identical_resend(monkeypatch):
+    monkeypatch.setattr(config, "QUERY_LOG", True)
+    conn = db.connect(":memory:")
+    try:
+        qid = db.log_query(
+            conn,
+            question="What?",
+            chat_ids=[-1],
+            window_ids=[1],
+            cited_ids=[1],
+            latency_ms=10,
+            model="test",
+            user_id=42,
+            answer="Because.",
+        )
+        assert qid is not None
+        assert db.save_review(
+            conn,
+            query_id=qid,
+            user_id=42,
+            rating=4,
+            comment="ok",
+            include_qa=True,
+            notify_admin_ids=[7],
+        )
+        pending = db.pending_review_notifications(conn)
+        assert len(pending) == 1
+        assert pending[0]["answer"] == "Because."
+        db.mark_review_notification_sent(conn, int(pending[0]["id"]))
+        assert db.save_review(
+            conn,
+            query_id=qid,
+            user_id=42,
+            rating=4,
+            comment="ok",
+            include_qa=True,
+            notify_admin_ids=[7],
+        )
+        assert db.pending_review_notifications(conn) == []
+        assert db.save_review(
+            conn,
+            query_id=qid,
+            user_id=42,
+            rating=1,
+            comment="ok",
+            include_qa=True,
+            notify_admin_ids=[7],
+        )
+        resent = db.pending_review_notifications(conn)
+        assert len(resent) == 1
+        assert int(resent[0]["rating"]) == 1
+    finally:
+        conn.close()
+

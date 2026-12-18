@@ -145,6 +145,19 @@ CREATE TABLE IF NOT EXISTS answer_reviews (
 
 CREATE INDEX IF NOT EXISTS idx_answer_reviews_ts ON answer_reviews (ts DESC);
 
+-- One row per administrator per saved review version. `sent=0` is the
+-- delivery obligation; a restart retries those rows instead of relying on
+-- the asker to submit again.
+CREATE TABLE IF NOT EXISTS review_notifications (
+  id          INTEGER PRIMARY KEY,
+  review_id   INTEGER NOT NULL,
+  admin_id    INTEGER NOT NULL,
+  review_ts   INTEGER NOT NULL,
+  fingerprint TEXT NOT NULL,
+  sent        INTEGER NOT NULL DEFAULT 0,
+  UNIQUE (review_id, admin_id, review_ts)
+);
+
 -- Per-user UI language (ru/en). Missing row means the default (Russian).
 CREATE TABLE IF NOT EXISTS user_prefs (
   user_id INTEGER PRIMARY KEY,
@@ -717,6 +730,7 @@ def save_review(
     rating: int,
     comment: str | None = None,
     include_qa: bool = True,
+    notify_admin_ids: list[int] | None = None,
 ) -> bool:
     """Persist a rating from the original asker. No-op when QUERY_LOG is off."""
     if not config.QUERY_LOG:
@@ -749,6 +763,16 @@ def save_review(
                 ts,
             ),
         )
+        if notify_admin_ids:
+            _queue_review_notifications(
+                conn,
+                query_id=int(query_id),
+                user_id=int(user_id),
+                rating=rating,
+                comment=comment,
+                include_qa=include_qa,
+                admin_ids=notify_admin_ids,
+            )
     return True
 
 
@@ -771,7 +795,7 @@ def list_reviews(
     return list(
         conn.execute(
             """SELECT r.id AS review_id, r.query_id, r.user_id, r.rating, r.comment,
-                      r.include_qa, r.ts, q.question, q.answer
+                      r.include_qa, r.ts, q.question, q.answer, q.chat_ids
                FROM answer_reviews r
                JOIN query_log q ON q.id = r.query_id
                ORDER BY r.ts DESC, r.id DESC
@@ -784,6 +808,83 @@ def list_reviews(
 def review_count(conn: sqlite3.Connection) -> int:
     row = conn.execute("SELECT COUNT(*) FROM answer_reviews").fetchone()
     return int(row[0] if row else 0)
+
+
+def review_notify_fingerprint(
+    rating: int, comment: str | None, include_qa: bool
+) -> str:
+    return f"{int(rating)}\n{1 if include_qa else 0}\n{comment or ''}"
+
+
+def _queue_review_notifications(
+    conn: sqlite3.Connection,
+    *,
+    query_id: int,
+    user_id: int,
+    rating: int,
+    comment: str | None,
+    include_qa: bool,
+    admin_ids: list[int],
+) -> None:
+    """Record who still needs this review version. Caller holds the write transaction."""
+    row = conn.execute(
+        "SELECT id, ts FROM answer_reviews WHERE query_id = ? AND user_id = ?",
+        (int(query_id), int(user_id)),
+    ).fetchone()
+    if row is None:
+        return
+    review_id = int(row["id"])
+    review_ts = int(row["ts"])
+    fingerprint = review_notify_fingerprint(rating, comment, include_qa)
+    for admin_id in sorted({int(admin_id) for admin_id in admin_ids}):
+        already = conn.execute(
+            """SELECT 1 FROM review_notifications
+               WHERE review_id = ? AND admin_id = ? AND sent = 1 AND fingerprint = ?
+               LIMIT 1""",
+            (review_id, admin_id, fingerprint),
+        ).fetchone()
+        conn.execute(
+            """DELETE FROM review_notifications
+               WHERE review_id = ? AND admin_id = ? AND sent = 0""",
+            (review_id, admin_id),
+        )
+        conn.execute(
+            """DELETE FROM review_notifications
+               WHERE review_id = ? AND admin_id = ? AND review_ts = ?
+                 AND fingerprint != ?""",
+            (review_id, admin_id, review_ts, fingerprint),
+        )
+        if already:
+            continue
+        conn.execute(
+            """INSERT INTO review_notifications
+               (review_id, admin_id, review_ts, fingerprint, sent)
+               VALUES (?, ?, ?, ?, 0)""",
+            (review_id, admin_id, review_ts, fingerprint),
+        )
+
+
+def pending_review_notifications(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    return list(
+        conn.execute(
+            """SELECT n.id, n.review_id, n.admin_id, n.review_ts, n.fingerprint,
+                      r.query_id, r.user_id, r.rating, r.comment, r.include_qa,
+                      q.question, q.answer, q.chat_ids
+               FROM review_notifications n
+               JOIN answer_reviews r ON r.id = n.review_id
+               JOIN query_log q ON q.id = r.query_id
+               WHERE n.sent = 0
+               ORDER BY n.id"""
+        )
+    )
+
+
+def mark_review_notification_sent(conn: sqlite3.Connection, note_id: int) -> None:
+    with conn:
+        conn.execute(
+            "UPDATE review_notifications SET sent = 1 WHERE id = ?",
+            (int(note_id),),
+        )
 
 
 def get_dm_chat(conn: sqlite3.Connection, user_id: int) -> int | None:
