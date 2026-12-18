@@ -868,7 +868,7 @@ def pending_review_notifications(conn: sqlite3.Connection) -> list[sqlite3.Row]:
     return list(
         conn.execute(
             """SELECT n.id, n.review_id, n.admin_id, n.review_ts, n.fingerprint,
-                      r.query_id, r.user_id, r.rating, r.comment, r.include_qa,
+                      r.query_id, r.user_id, r.rating, r.comment, r.include_qa, r.ts,
                       q.question, q.answer, q.chat_ids
                FROM review_notifications n
                JOIN answer_reviews r ON r.id = n.review_id
@@ -884,6 +884,74 @@ def mark_review_notification_sent(conn: sqlite3.Connection, note_id: int) -> Non
         conn.execute(
             "UPDATE review_notifications SET sent = 1 WHERE id = ?",
             (int(note_id),),
+        )
+
+
+def get_pending_review_notification(
+    conn: sqlite3.Connection, note_id: int
+) -> sqlite3.Row | None:
+    row = conn.execute(
+        """SELECT n.id, n.review_id, n.admin_id, n.review_ts, n.fingerprint,
+                  r.query_id, r.user_id, r.rating, r.comment, r.include_qa, r.ts,
+                  q.question, q.answer, q.chat_ids
+           FROM review_notifications n
+           JOIN answer_reviews r ON r.id = n.review_id
+           JOIN query_log q ON q.id = r.query_id
+           WHERE n.id = ? AND n.sent = 0""",
+        (int(note_id),),
+    ).fetchone()
+    return row
+
+
+def review_notification_matches_review(row: sqlite3.Row) -> bool:
+    """Queued obligation still matches the live review row (ts + payload)."""
+    current_fp = review_notify_fingerprint(
+        int(row["rating"]), row["comment"], bool(int(row["include_qa"]))
+    )
+    return (
+        row["fingerprint"] == current_fp
+        and int(row["review_ts"]) == int(row["ts"])
+    )
+
+
+def try_mark_review_notification_sent(
+    conn: sqlite3.Connection,
+    *,
+    note_id: int,
+    review_id: int,
+    fingerprint: str,
+    review_ts: int,
+) -> bool:
+    with conn:
+        cur = conn.execute(
+            """UPDATE review_notifications SET sent = 1
+               WHERE id = ? AND sent = 0 AND review_id = ?
+                 AND fingerprint = ? AND review_ts = ?""",
+            (int(note_id), int(review_id), fingerprint, int(review_ts)),
+        )
+        return cur.rowcount > 0
+
+
+def discard_review_notification(conn: sqlite3.Connection, note_id: int) -> None:
+    with conn:
+        conn.execute(
+            "DELETE FROM review_notifications WHERE id = ? AND sent = 0",
+            (int(note_id),),
+        )
+
+
+def discard_review_notifications_not_in_admins(
+    conn: sqlite3.Connection, admin_ids: set[int]
+) -> None:
+    if not admin_ids:
+        with conn:
+            conn.execute("DELETE FROM review_notifications WHERE sent = 0")
+        return
+    placeholders = ",".join("?" * len(admin_ids))
+    with conn:
+        conn.execute(
+            f"DELETE FROM review_notifications WHERE sent = 0 AND admin_id NOT IN ({placeholders})",
+            tuple(sorted(admin_ids)),
         )
 
 

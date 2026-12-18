@@ -168,3 +168,43 @@ def test_notification_queue_skips_identical_resend(monkeypatch):
     finally:
         conn.close()
 
+
+def test_try_mark_review_notification_is_conditional(monkeypatch):
+    monkeypatch.setattr(config, "QUERY_LOG", True)
+    conn = db.connect(":memory:")
+    try:
+        qid = db.log_query(
+            conn,
+            question="Q",
+            chat_ids=[-1],
+            window_ids=[1],
+            cited_ids=[],
+            latency_ms=1,
+            model="m",
+            user_id=1,
+            answer="A",
+        )
+        assert qid is not None
+        db.save_review(
+            conn, query_id=qid, user_id=1, rating=2, include_qa=True, notify_admin_ids=[9]
+        )
+        pending = db.pending_review_notifications(conn)
+        note = pending[0]
+        assert db.review_notification_matches_review(note)
+        assert db.try_mark_review_notification_sent(
+            conn,
+            note_id=int(note["id"]),
+            review_id=int(note["review_id"]),
+            fingerprint=note["fingerprint"],
+            review_ts=int(note["review_ts"]),
+        )
+        assert not db.try_mark_review_notification_sent(
+            conn,
+            note_id=int(note["id"]),
+            review_id=int(note["review_id"]),
+            fingerprint=note["fingerprint"],
+            review_ts=int(note["review_ts"]),
+        )
+    finally:
+        conn.close()
+

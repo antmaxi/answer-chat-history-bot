@@ -506,7 +506,7 @@ def _review_submit_keyboard(lang: str, query_id: int, rating: int) -> InlineKeyb
     )
 
 
-def _pending_review_ready(message: Message) -> dict | None:
+async def _pending_review_ready(bot: Bot, message: Message) -> dict | None:
     key = _ask_key(message)
     if key is None:
         return None
@@ -515,7 +515,19 @@ def _pending_review_ready(message: Message) -> dict | None:
         return None
     started = float(payload.get("started", 0))
     if time.monotonic() - started > _ASK_PENDING_SECONDS:
-        _pending_review.pop(key, None)
+        draft_id = payload.get("draft_id")
+        try:
+            await _restore_review_controls(bot, key[0], key[1], payload)
+        except Exception:
+            log.warning(
+                "expired review restore failed chat=%s user=%s",
+                key[0],
+                key[1],
+                exc_info=True,
+            )
+        current = _pending_review.get(key)
+        if current is not None and current.get("draft_id") == draft_id:
+            _pending_review.pop(key, None)
         return None
     return payload
 
@@ -628,7 +640,15 @@ async def _release_pending_review(bot: Bot | None, key: tuple[int, int] | None) 
         return False
     draft_id = payload.get("draft_id")
     if bot is not None:
-        await _restore_review_controls(bot, key[0], key[1], payload)
+        try:
+            await _restore_review_controls(bot, key[0], key[1], payload)
+        except Exception:
+            log.warning(
+                "review control restore failed chat=%s user=%s",
+                key[0],
+                key[1],
+                exc_info=True,
+            )
     current = _pending_review.get(key)
     if current is not None and current.get("draft_id") == draft_id:
         _pending_review.pop(key, None)
@@ -1089,7 +1109,9 @@ async def _consume_pending_ask(message: Message) -> bool:
 
 async def _consume_pending_review(message: Message) -> bool:
     """Optional review comment while a rating is in progress (reply to bot prompt)."""
-    payload = _pending_review_ready(message)
+    if message.bot is None:
+        return False
+    payload = await _pending_review_ready(message.bot, message)
     if payload is None or payload.get("rating") is None:
         return False
     if not message.reply_to_message:
@@ -1381,8 +1403,13 @@ async def cmd_cancel(message: Message, bot: Bot) -> None:
     if key is not None:
         had_pending = _pending_ask.pop(key, None) is not None
         had_pending = _pending_similar.pop(key, None) is not None or had_pending
-        had_pending = await _release_pending_review(bot, key) or had_pending
         n = _cancel_in_flight(key)
+        try:
+            had_pending = await _release_pending_review(bot, key) or had_pending
+        except Exception:
+            log.warning("release pending review on /cancel failed", exc_info=True)
+            had_pending = key in _pending_review or had_pending
+            _pending_review.pop(key, None)
     if n or had_pending:
         await message.reply(i18n.t(lang, "search_cancelled"))
     else:
@@ -2003,26 +2030,47 @@ async def _notify_admins(bot: Bot, text: str) -> None:
 
 async def _flush_review_notifications(bot: Bot) -> None:
     """Deliver review notifications still marked unsent. Safe to repeat."""
+    await _db(
+        db.discard_review_notifications_not_in_admins,
+        conn,
+        set(config.ADMIN_USER_IDS),
+    )
     pending = await _db(db.pending_review_notifications, conn)
     for note in pending:
+        note_id = int(note["id"])
         admin_id = int(note["admin_id"])
-        lang = await _lang_for(int(note["user_id"]))
+        if admin_id not in config.ADMIN_USER_IDS:
+            await _db(db.discard_review_notification, conn, note_id)
+            continue
+        fresh = await _db(db.get_pending_review_notification, conn, note_id)
+        if fresh is None or not db.review_notification_matches_review(fresh):
+            if fresh is not None:
+                await _db(db.discard_review_notification, conn, note_id)
+            continue
+        lang = await _lang_for(int(fresh["user_id"]))
         visible = await _sources_visible_to(
-            bot, admin_id, reviews.source_chat_ids(note["chat_ids"])
+            bot, admin_id, reviews.source_chat_ids(fresh["chat_ids"])
         )
         text = reviews.format_admin_dm(
             lang,
-            query_id=int(note["query_id"]),
-            user_id=int(note["user_id"]),
-            question=note["question"],
-            answer=note["answer"],
-            rating=int(note["rating"]),
-            comment=note["comment"],
-            include_qa=bool(int(note["include_qa"])),
+            query_id=int(fresh["query_id"]),
+            user_id=int(fresh["user_id"]),
+            question=fresh["question"],
+            answer=fresh["answer"],
+            rating=int(fresh["rating"]),
+            comment=fresh["comment"],
+            include_qa=bool(int(fresh["include_qa"])),
             hide_source=not visible,
         )
         if await _dm_admin(bot, admin_id, text):
-            await _db(db.mark_review_notification_sent, conn, int(note["id"]))
+            await _db(
+                db.try_mark_review_notification_sent,
+                conn,
+                note_id=note_id,
+                review_id=int(fresh["review_id"]),
+                fingerprint=str(fresh["fingerprint"]),
+                review_ts=int(fresh["review_ts"]),
+            )
 
 
 async def _notify_status(bot: Bot, key: str, **kwargs) -> None:

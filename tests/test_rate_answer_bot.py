@@ -391,6 +391,7 @@ def test_comment_confirmation_binds_only_the_same_draft(bot_module):
             }
         )
 
+    telegram = Bot("123:token", session=AsyncMock())
     message = SimpleNamespace(
         chat=SimpleNamespace(id=-100123),
         from_user=SimpleNamespace(id=12),
@@ -399,6 +400,7 @@ def test_comment_confirmation_binds_only_the_same_draft(bot_module):
         text="hello",
         caption=None,
         reply=reply_same,
+        bot=telegram,
     )
 
     async def run_same():
