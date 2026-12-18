@@ -131,6 +131,20 @@ CREATE TABLE IF NOT EXISTS query_log (
   abstain     INTEGER NOT NULL DEFAULT 0
 );
 
+CREATE TABLE IF NOT EXISTS answer_reviews (
+  id           INTEGER PRIMARY KEY,
+  query_id     INTEGER NOT NULL,
+  user_id      INTEGER NOT NULL,
+  rating       INTEGER NOT NULL CHECK (rating >= 0 AND rating <= 5),
+  comment      TEXT,
+  include_qa   INTEGER NOT NULL DEFAULT 1,
+  ts           INTEGER NOT NULL,
+  UNIQUE (query_id, user_id),
+  FOREIGN KEY (query_id) REFERENCES query_log(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_answer_reviews_ts ON answer_reviews (ts DESC);
+
 -- Per-user UI language (ru/en). Missing row means the default (Russian).
 CREATE TABLE IF NOT EXISTS user_prefs (
   user_id INTEGER PRIMARY KEY,
@@ -693,6 +707,83 @@ def retrieval_misses(conn: sqlite3.Connection, limit: int = 50) -> list[sqlite3.
             (max(0, int(limit)),),
         )
     )
+
+
+def save_review(
+    conn: sqlite3.Connection,
+    *,
+    query_id: int,
+    user_id: int,
+    rating: int,
+    comment: str | None = None,
+    include_qa: bool = True,
+) -> bool:
+    """Persist a rating from the original asker. No-op when QUERY_LOG is off."""
+    if not config.QUERY_LOG:
+        return False
+    rating = int(rating)
+    if rating < 0 or rating > 5:
+        return False
+    row = conn.execute(
+        "SELECT user_id FROM query_log WHERE id = ?", (int(query_id),)
+    ).fetchone()
+    if row is None or int(row[0]) != int(user_id):
+        return False
+    ts = int(time.time())
+    with conn:
+        conn.execute(
+            """INSERT INTO answer_reviews
+               (query_id, user_id, rating, comment, include_qa, ts)
+               VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT(query_id, user_id) DO UPDATE SET
+                 rating = excluded.rating,
+                 comment = excluded.comment,
+                 include_qa = excluded.include_qa,
+                 ts = excluded.ts""",
+            (
+                int(query_id),
+                int(user_id),
+                rating,
+                comment,
+                1 if include_qa else 0,
+                ts,
+            ),
+        )
+    return True
+
+
+def get_query_for_review(
+    conn: sqlite3.Connection, query_id: int, user_id: int
+) -> sqlite3.Row | None:
+    """Logged question row if it belongs to this asker."""
+    return conn.execute(
+        """SELECT id, user_id, question, answer, cited_ids, abstain
+           FROM query_log WHERE id = ? AND user_id = ?""",
+        (int(query_id), int(user_id)),
+    ).fetchone()
+
+
+def list_reviews(
+    conn: sqlite3.Connection, *, limit: int = 20, offset: int = 0
+) -> list[sqlite3.Row]:
+    cap = max(0, min(int(limit), 100))
+    off = max(0, int(offset))
+    return list(
+        conn.execute(
+            """SELECT r.id AS review_id, r.query_id, r.user_id, r.rating, r.comment,
+                      r.include_qa, r.ts, q.question, q.answer
+               FROM answer_reviews r
+               JOIN query_log q ON q.id = r.query_id
+               ORDER BY r.ts DESC, r.id DESC
+               LIMIT ? OFFSET ?""",
+            (cap, off),
+        )
+    )
+
+
+def review_count(conn: sqlite3.Connection) -> int:
+    row = conn.execute("SELECT COUNT(*) FROM answer_reviews").fetchone()
+    return int(row[0] if row else 0)
 
 
 def get_dm_chat(conn: sqlite3.Connection, user_id: int) -> int | None:

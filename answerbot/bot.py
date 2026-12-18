@@ -44,7 +44,7 @@ from aiogram.types import (
     Message,
 )
 
-from . import adminlog, answer, chat_scope, config, cooldown, db, embed, faq, followup, i18n, ichbin, index, logconfig, membership, people, retrieve
+from . import adminlog, answer, chat_scope, config, cooldown, db, embed, faq, followup, i18n, ichbin, index, logconfig, membership, people, retrieve, reviews
 from .info import (
     format_info,
     format_latency,
@@ -80,6 +80,8 @@ _lang_cache: dict[int, str] = {}
 # (chat_id, user_id) -> monotonic time /ask or /similar_people was issued with no follow-up yet.
 _pending_ask: dict[tuple[int, int], float] = {}
 _pending_similar: dict[tuple[int, int], float] = {}
+# query_id, rating, comment, wrong_source_eligible, started monotonic
+_pending_review: dict[tuple[int, int], dict] = {}
 _ASK_PENDING_SECONDS = 5 * 60
 _ichbin_lock = asyncio.Lock()
 # In-flight retrieve+answer tasks, cancelled by /cancel.
@@ -260,6 +262,7 @@ def _cancel_pending_ask(message: Message) -> None:
     if key is not None:
         _pending_ask.pop(key, None)
         _pending_similar.pop(key, None)
+        _pending_review.pop(key, None)
 
 
 def _arm_pending_ask(message: Message) -> None:
@@ -425,6 +428,136 @@ def _settings_keyboard(lang: str) -> InlineKeyboardMarkup:
             ]
         ]
     )
+
+
+def _answer_action_keyboard(
+    lang: str, *, query_id: int, show_wrong_source: bool
+) -> InlineKeyboardMarkup:
+    row: list[InlineKeyboardButton] = []
+    if show_wrong_source:
+        row.append(
+            InlineKeyboardButton(
+                text=i18n.t(lang, "wrong_source"),
+                callback_data=f"miss:{query_id}",
+            )
+        )
+    row.append(
+        InlineKeyboardButton(
+            text=i18n.t(lang, "rate_answer"),
+            callback_data=f"rate:{query_id}",
+        )
+    )
+    return InlineKeyboardMarkup(inline_keyboard=[row])
+
+
+def _rating_picker_keyboard(lang: str, query_id: int) -> InlineKeyboardMarkup:
+    nums = [
+        InlineKeyboardButton(text=str(n), callback_data=f"rate:{query_id}:{n}")
+        for n in range(6)
+    ]
+    cancel = InlineKeyboardButton(
+        text=i18n.t(lang, "rate_cancel"), callback_data=f"rev:cancel:{query_id}"
+    )
+    return InlineKeyboardMarkup(inline_keyboard=[nums[:3], nums[3:], [cancel]])
+
+
+def _review_submit_keyboard(lang: str, query_id: int, rating: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=i18n.t(lang, "rate_skip_comment"),
+                    callback_data=f"rev:skip:{query_id}:{rating}",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=i18n.t(lang, "rate_submit"),
+                    callback_data=f"rev:save:{query_id}:{rating}:1",
+                ),
+                InlineKeyboardButton(
+                    text=i18n.t(lang, "rate_submit_no_qa"),
+                    callback_data=f"rev:save:{query_id}:{rating}:0",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text=i18n.t(lang, "rate_cancel"),
+                    callback_data=f"rev:cancel:{query_id}",
+                )
+            ],
+        ]
+    )
+
+
+def _pending_review_ready(message: Message) -> dict | None:
+    key = _ask_key(message)
+    if key is None:
+        return None
+    payload = _pending_review.get(key)
+    if payload is None:
+        return None
+    started = float(payload.get("started", 0))
+    if time.monotonic() - started > _ASK_PENDING_SECONDS:
+        _pending_review.pop(key, None)
+        return None
+    return payload
+
+
+def _arm_pending_review(
+    message: Message, *, query_id: int, wrong_source: bool, rating: int | None = None
+) -> None:
+    key = _ask_key(message)
+    if key is None:
+        return
+    _pending_ask.pop(key, None)
+    _pending_similar.pop(key, None)
+    _pending_review[key] = {
+        "query_id": query_id,
+        "rating": rating,
+        "comment": None,
+        "wrong_source": wrong_source,
+        "started": time.monotonic(),
+    }
+
+
+async def _finalize_review(
+    bot: Bot,
+    user_id: int,
+    chat_id: int,
+    query_id: int,
+    rating: int,
+    include_qa: bool,
+    comment: str | None,
+) -> bool:
+    saved = await _db(
+        db.save_review,
+        conn,
+        query_id=query_id,
+        user_id=user_id,
+        rating=rating,
+        comment=comment,
+        include_qa=include_qa,
+    )
+    if not saved:
+        return False
+    lang = await _lang_for(user_id)
+    row = await _db(db.get_query_for_review, conn, query_id, user_id)
+    if row is not None:
+        dm = reviews.format_admin_dm(
+            lang,
+            query_id=int(row["id"]),
+            user_id=int(row["user_id"]),
+            question=row["question"],
+            answer=row["answer"],
+            rating=rating,
+            comment=comment,
+            include_qa=include_qa,
+        )
+        await _notify_admins(bot, dm)
+    key = (chat_id, user_id)
+    _pending_review.pop(key, None)
+    return True
 
 
 async def set_user_commands(bot: Bot, chat, user) -> None:
@@ -774,11 +907,12 @@ async def respond(message: Message, question: str, chat_id: int | list[int]) -> 
                 include_chat=include_chat,
             )
         keyboard = None
-        if query_id and user_id and result.cited_hits() and not result.abstain:
-            button = InlineKeyboardButton(
-                text=i18n.t(lang, "wrong_source"), callback_data=f"miss:{query_id}"
+        if query_id and user_id:
+            keyboard = _answer_action_keyboard(
+                lang,
+                query_id=query_id,
+                show_wrong_source=bool(result.cited_hits() and not result.abstain),
             )
-            keyboard = InlineKeyboardMarkup(inline_keyboard=[[button]])
         await thinking.edit_text(
             body,
             reply_markup=keyboard,
@@ -819,6 +953,27 @@ async def _consume_pending_ask(message: Message) -> bool:
     _cancel_pending_ask(message)
     user_id = message.from_user.id if message.from_user else None
     await respond(message, text, await _search_chats_for(message.bot, user_id))
+    return True
+
+
+async def _consume_pending_review(message: Message) -> bool:
+    """Optional review comment while a rating is in progress (reply to bot prompt)."""
+    payload = _pending_review_ready(message)
+    if payload is None or payload.get("rating") is None:
+        return False
+    if not message.reply_to_message:
+        return False
+    text = (message.text or message.caption or "").strip()
+    if not text:
+        return False
+    payload["comment"] = text
+    lang = await _lang_for(message.from_user.id if message.from_user else None)
+    query_id = int(payload["query_id"])
+    rating = int(payload["rating"])
+    await message.reply(
+        i18n.t(lang, "rate_comment_received"),
+        reply_markup=_review_submit_keyboard(lang, query_id, rating),
+    )
     return True
 
 
@@ -873,6 +1028,158 @@ async def report_wrong_source(query: CallbackQuery, bot: Bot) -> None:
     recorded = await _db(db.report_wrong_source, conn, query_id, user_id)
     lang = await _lang_for(user_id)
     await query.answer(i18n.t(lang, "report_saved" if recorded else "report_unavailable"))
+
+
+@dp.callback_query(F.data.regexp(r"^rate:[1-9][0-9]{0,17}$"))
+async def rate_answer_open(query: CallbackQuery, bot: Bot) -> None:
+    if not await _ensure_member_callback(query, bot):
+        return
+    if not isinstance(query.message, Message):
+        return
+    user_id = query.from_user.id
+    data = query.data or ""
+    query_id = int(data.split(":")[1])
+    lang = await _lang_for(user_id)
+    row = await _db(db.get_query_for_review, conn, query_id, user_id)
+    if row is None:
+        await query.answer(i18n.t(lang, "rate_unavailable"), show_alert=True)
+        return
+    wrong = reviews.wrong_source_eligible(row)
+    _arm_pending_review(query.message, query_id=query_id, wrong_source=wrong)
+    await query.message.edit_reply_markup(
+        reply_markup=_rating_picker_keyboard(lang, query_id)
+    )
+    await query.answer(i18n.t(lang, "rate_prompt"))
+
+
+@dp.callback_query(F.data.regexp(r"^rate:[1-9][0-9]{0,17}:[0-5]$"))
+async def rate_answer_pick(query: CallbackQuery, bot: Bot) -> None:
+    if not await _ensure_member_callback(query, bot):
+        return
+    if not isinstance(query.message, Message):
+        return
+    user_id = query.from_user.id
+    data = query.data or ""
+    _parts = data.split(":")
+    query_id = int(_parts[1])
+    rating = int(_parts[2])
+    lang = await _lang_for(user_id)
+    row = await _db(db.get_query_for_review, conn, query_id, user_id)
+    if row is None:
+        await query.answer(i18n.t(lang, "rate_unavailable"), show_alert=True)
+        return
+    wrong = reviews.wrong_source_eligible(row)
+    _arm_pending_review(
+        query.message, query_id=query_id, wrong_source=wrong, rating=rating
+    )
+    await query.message.edit_reply_markup(reply_markup=None)
+    await query.message.reply(
+        i18n.t(lang, "rate_comment_prompt"),
+        reply_markup=_review_submit_keyboard(lang, query_id, rating),
+    )
+    await query.answer()
+
+
+@dp.callback_query(F.data.regexp(r"^rev:cancel:[1-9][0-9]{0,17}$"))
+async def rate_answer_cancel(query: CallbackQuery, bot: Bot) -> None:
+    if not await _ensure_member_callback(query, bot):
+        return
+    if not isinstance(query.message, Message):
+        return
+    user_id = query.from_user.id
+    data = query.data or ""
+    query_id = int(data.split(":")[2])
+    lang = await _lang_for(user_id)
+    key = (query.message.chat.id, user_id)
+    payload = _pending_review.pop(key, {})
+    wrong = bool(payload.get("wrong_source"))
+    row = await _db(db.get_query_for_review, conn, query_id, user_id)
+    if row is not None:
+        wrong = reviews.wrong_source_eligible(row)
+    answer_msg = query.message
+    if query.message.reply_to_message is not None:
+        answer_msg = query.message.reply_to_message
+    if isinstance(answer_msg, Message):
+        try:
+            await answer_msg.edit_reply_markup(
+                reply_markup=_answer_action_keyboard(
+                    lang, query_id=query_id, show_wrong_source=wrong
+                )
+            )
+        except TelegramBadRequest:
+            pass
+    try:
+        await query.message.edit_reply_markup(reply_markup=None)
+    except TelegramBadRequest:
+        pass
+    await query.answer()
+
+
+@dp.callback_query(F.data.regexp(r"^rev:skip:[1-9][0-9]{0,17}:[0-5]$"))
+async def rate_answer_skip_comment(query: CallbackQuery, bot: Bot) -> None:
+    if not await _ensure_member_callback(query, bot):
+        return
+    user_id = query.from_user.id
+    if query.message is not None:
+        key = (query.message.chat.id, user_id)
+        payload = _pending_review.get(key)
+        if payload is not None:
+            payload["comment"] = None
+    lang = await _lang_for(user_id)
+    await query.answer(i18n.t(lang, "rate_skip_comment"))
+
+
+@dp.callback_query(F.data.regexp(r"^rev:save:[1-9][0-9]{0,17}:[0-5]:[01]$"))
+async def rate_answer_save(query: CallbackQuery, bot: Bot) -> None:
+    if not await _ensure_member_callback(query, bot):
+        return
+    if not isinstance(query.message, Message):
+        return
+    user_id = query.from_user.id
+    chat_id = query.message.chat.id
+    data = query.data or ""
+    _parts = data.split(":")
+    query_id = int(_parts[2])
+    rating = int(_parts[3])
+    include_qa = _parts[4] == "1"
+    lang = await _lang_for(user_id)
+    key = (chat_id, user_id)
+    payload = _pending_review.get(key, {})
+    comment = payload.get("comment")
+    if comment is not None:
+        comment = str(comment).strip() or None
+    ok = await _finalize_review(
+        bot,
+        user_id,
+        chat_id,
+        query_id,
+        rating,
+        include_qa,
+        comment,
+    )
+    await query.answer(
+        i18n.t(lang, "rate_thanks" if ok else "rate_unavailable"),
+        show_alert=not ok,
+    )
+    if ok:
+        row = await _db(db.get_query_for_review, conn, query_id, user_id)
+        wrong = reviews.wrong_source_eligible(row) if row else False
+        root = query.message
+        if query.message.reply_to_message is not None:
+            root = query.message.reply_to_message
+        if isinstance(root, Message):
+            try:
+                await root.edit_reply_markup(
+                    reply_markup=_answer_action_keyboard(
+                        lang, query_id=query_id, show_wrong_source=wrong
+                    )
+                )
+            except TelegramBadRequest:
+                pass
+            try:
+                await query.message.edit_reply_markup(reply_markup=None)
+            except TelegramBadRequest:
+                pass
 
 
 @dp.callback_query(F.data == "settings:toggle_lang")
@@ -1064,6 +1371,27 @@ async def cmd_stats(message: Message, command, bot: Bot) -> None:
     s = await _db(db.stats, conn)
     s["user_in_use"] = _non_admin_in_flight()
     await message.reply(format_stats(s, lang, questions=True))
+
+
+@dp.message(Command("reviews"))
+async def cmd_reviews(message: Message, command, bot: Bot) -> None:
+    if not await _ensure_member(message, bot):
+        return
+    _cancel_pending_ask(message)
+    lang = await _lang_for(message.from_user.id if message.from_user else None)
+    if not message.from_user or message.from_user.id not in config.ADMIN_USER_IDS:
+        await message.reply(i18n.t(lang, "admins_only"))
+        return
+    try:
+        limit = reviews.parse_reviews_limit(command.args)
+    except ValueError:
+        await message.reply(i18n.t(lang, "reviews_usage"))
+        return
+    rows = await _db(db.list_reviews, conn, limit=limit)
+    total = await _db(db.review_count, conn)
+    text = reviews.format_reviews_list(lang, rows, total=total)
+    for part in telegram_chunks(text):
+        await message.reply(part)
 
 
 @dp.message(Command("reindex"))
@@ -1435,6 +1763,9 @@ async def on_group_message(message: Message, bot: Bot) -> None:
     if await _consume_pending_similar(message):
         return
 
+    if await _consume_pending_review(message):
+        return
+
     if await _consume_pending_ask(message):
         return
 
@@ -1472,6 +1803,8 @@ async def on_private_message(message: Message, bot: Bot) -> None:
     if not message.text:
         return
     if not await _ensure_member(message, bot):
+        return
+    if await _consume_pending_review(message):
         return
     if await _consume_pending_ask(message):
         return
