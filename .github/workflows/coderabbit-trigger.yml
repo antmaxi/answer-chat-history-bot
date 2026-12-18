@@ -1,11 +1,11 @@
 name: CodeRabbit review trigger
 
 # Free / <10★ public repos: start review via user PAT comment (not GITHUB_TOKEN).
-# Fixes: Hermes coderabbitloop (local gh push), not @coderabbitai fix comments (paid).
+# Uses pull_request_target so fork PRs receive secrets; comment-only — no checkout.
 # Secret: CODERABBIT_TRIGGER_TOKEN — fine-grained PAT, Issues: Read and write.
 
 on:
-  pull_request:
+  pull_request_target:
     types: [opened, reopened, ready_for_review, synchronize]
 
 permissions: {}
