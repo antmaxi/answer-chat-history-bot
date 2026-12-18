@@ -56,6 +56,7 @@ def test_reviews_in_group_dms_admin_not_group(bot_module, monkeypatch):
 
     async def capture_dm(telegram, uid, text):
         dms.append(text)
+        return True
 
     monkeypatch.setattr(bot, "_dm_admin", capture_dm)
     monkeypatch.setattr(bot, "_ensure_member", AsyncMock(return_value=True))

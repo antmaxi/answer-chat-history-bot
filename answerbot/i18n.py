@@ -94,6 +94,10 @@ T: dict[str, dict[str, str]] = {
         "reviews_header": "Reviews ({shown} shown, {total} total)",
         "reviews_usage": "Usage: /reviews or /reviews <limit>",
         "reviews_sent_private": "Review list sent to you in private chat.",
+        "reviews_dm_failed": (
+            "Could not DM the review list. Open a private chat with the bot "
+            "(/start) and run /reviews again."
+        ),
         "reviews_notify_full": "admin DM: full Q&A",
         "reviews_notify_rating_only": "admin DM: rating only",
         "reviews_row_header": "#{review_id} · {ts} · user {user_id} · ★{rating} · {flag}",
@@ -302,6 +306,10 @@ T: dict[str, dict[str, str]] = {
         "reviews_header": "Оценки (показано {shown}, всего {total})",
         "reviews_usage": "Использование: /reviews или /reviews <лимит>",
         "reviews_sent_private": "Список оценок отправлен вам в личку.",
+        "reviews_dm_failed": (
+            "Не удалось отправить список в личку. Откройте чат с ботом (/start) "
+            "и снова выполните /reviews."
+        ),
         "reviews_notify_full": "админам: с вопросом и ответом",
         "reviews_notify_rating_only": "админам: только оценка",
         "reviews_row_header": "#{review_id} · {ts} · user {user_id} · ★{rating} · {flag}",
