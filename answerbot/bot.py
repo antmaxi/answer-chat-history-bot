@@ -505,11 +505,14 @@ def _pending_review_ready(message: Message) -> dict | None:
 
 
 def _arm_pending_review(
-    message: Message, *, query_id: int, wrong_source: bool, rating: int | None = None
+    message: Message,
+    *,
+    user_id: int,
+    query_id: int,
+    wrong_source: bool,
+    rating: int | None = None,
 ) -> None:
-    key = _ask_key(message)
-    if key is None:
-        return
+    key = (message.chat.id, user_id)
     _pending_ask.pop(key, None)
     _pending_similar.pop(key, None)
     _pending_review[key] = {
@@ -518,6 +521,7 @@ def _arm_pending_review(
         "comment": None,
         "wrong_source": wrong_source,
         "started": time.monotonic(),
+        "answer_message_id": message.message_id,
     }
 
 
@@ -1045,7 +1049,9 @@ async def rate_answer_open(query: CallbackQuery, bot: Bot) -> None:
         await query.answer(i18n.t(lang, "rate_unavailable"), show_alert=True)
         return
     wrong = reviews.wrong_source_eligible(row)
-    _arm_pending_review(query.message, query_id=query_id, wrong_source=wrong)
+    _arm_pending_review(
+        query.message, user_id=user_id, query_id=query_id, wrong_source=wrong
+    )
     await query.message.edit_reply_markup(
         reply_markup=_rating_picker_keyboard(lang, query_id)
     )
@@ -1070,7 +1076,11 @@ async def rate_answer_pick(query: CallbackQuery, bot: Bot) -> None:
         return
     wrong = reviews.wrong_source_eligible(row)
     _arm_pending_review(
-        query.message, query_id=query_id, wrong_source=wrong, rating=rating
+        query.message,
+        user_id=user_id,
+        query_id=query_id,
+        wrong_source=wrong,
+        rating=rating,
     )
     await query.message.edit_reply_markup(reply_markup=None)
     await query.message.reply(
@@ -1090,15 +1100,23 @@ async def rate_answer_cancel(query: CallbackQuery, bot: Bot) -> None:
     data = query.data or ""
     query_id = int(data.split(":")[2])
     lang = await _lang_for(user_id)
-    key = (query.message.chat.id, user_id)
-    payload = _pending_review.pop(key, {})
-    wrong = bool(payload.get("wrong_source"))
     row = await _db(db.get_query_for_review, conn, query_id, user_id)
-    if row is not None:
-        wrong = reviews.wrong_source_eligible(row)
-    answer_msg = query.message
-    if query.message.reply_to_message is not None:
-        answer_msg = query.message.reply_to_message
+    if row is None:
+        await query.answer(i18n.t(lang, "rate_unavailable"), show_alert=True)
+        return
+    key = (query.message.chat.id, user_id)
+    payload = _pending_review.get(key)
+    if payload is None or int(payload.get("query_id", -1)) != query_id:
+        await query.answer(i18n.t(lang, "rate_unavailable"), show_alert=True)
+        return
+    _pending_review.pop(key, None)
+    wrong = reviews.wrong_source_eligible(row)
+    prompt_msg = query.message
+    answer_msg = prompt_msg
+    if prompt_msg.reply_to_message is not None:
+        answer_msg = prompt_msg.reply_to_message
+    elif payload.get("answer_message_id") == prompt_msg.message_id:
+        answer_msg = prompt_msg
     if isinstance(answer_msg, Message):
         try:
             await answer_msg.edit_reply_markup(
@@ -1108,10 +1126,15 @@ async def rate_answer_cancel(query: CallbackQuery, bot: Bot) -> None:
             )
         except TelegramBadRequest:
             pass
-    try:
-        await query.message.edit_reply_markup(reply_markup=None)
-    except TelegramBadRequest:
-        pass
+    if (
+        isinstance(prompt_msg, Message)
+        and isinstance(answer_msg, Message)
+        and prompt_msg.message_id != answer_msg.message_id
+    ):
+        try:
+            await prompt_msg.edit_reply_markup(reply_markup=None)
+        except TelegramBadRequest:
+            pass
     await query.answer()
 
 
@@ -1144,7 +1167,14 @@ async def rate_answer_save(query: CallbackQuery, bot: Bot) -> None:
     include_qa = _parts[4] == "1"
     lang = await _lang_for(user_id)
     key = (chat_id, user_id)
-    payload = _pending_review.get(key, {})
+    payload = _pending_review.get(key)
+    if (
+        payload is None
+        or int(payload.get("query_id", -1)) != query_id
+        or int(payload.get("rating", -1)) != rating
+    ):
+        await query.answer(i18n.t(lang, "rate_unavailable"), show_alert=True)
+        return
     comment = payload.get("comment")
     if comment is not None:
         comment = str(comment).strip() or None
@@ -1390,6 +1420,12 @@ async def cmd_reviews(message: Message, command, bot: Bot) -> None:
     rows = await _db(db.list_reviews, conn, limit=limit)
     total = await _db(db.review_count, conn)
     text = reviews.format_reviews_list(lang, rows, total=total)
+    admin_id = message.from_user.id
+    if message.chat.type != ChatType.PRIVATE:
+        for part in telegram_chunks(text):
+            await _dm_admin(bot, admin_id, part)
+        await message.reply(i18n.t(lang, "reviews_sent_private"))
+        return
     for part in telegram_chunks(text):
         await message.reply(part)
 
@@ -1817,9 +1853,12 @@ async def _dm_admin(bot: Bot, uid: int, text: str) -> None:
     try:
         await bot.send_message(uid, text)
     except TelegramForbiddenError:
-        log.warning("admin %s has not started a chat with the bot; cannot send %r", uid, text)
+        log.warning(
+            "admin %s has not started a chat with the bot; cannot deliver notification",
+            uid,
+        )
     except Exception:
-        log.warning("failed to notify admin %s (%s)", uid, text, exc_info=True)
+        log.warning("failed to notify admin %s", uid, exc_info=True)
 
 
 async def _notify_admins(bot: Bot, text: str) -> None:

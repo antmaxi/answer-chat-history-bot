@@ -1,0 +1,32 @@
+name: CodeRabbit review trigger
+
+# Free / <10★ public repos: start review via user PAT comment (not GITHUB_TOKEN).
+# Fixes: Hermes coderabbitloop (local gh push), not @coderabbitai fix comments (paid).
+# Secret: CODERABBIT_TRIGGER_TOKEN — fine-grained PAT, Issues: Read and write.
+
+on:
+  pull_request:
+    types: [opened, reopened, ready_for_review, synchronize]
+
+permissions: {}
+
+concurrency:
+  group: coderabbit-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  request-review:
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Request CodeRabbit review
+        env:
+          GH_TOKEN: ${{ secrets.CODERABBIT_TRIGGER_TOKEN }}
+          PR: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::CODERABBIT_TRIGGER_TOKEN is not set; skipping."
+            exit 0
+          fi
+          gh pr comment "$PR" --repo "$REPO" --body "@coderabbitai review"
