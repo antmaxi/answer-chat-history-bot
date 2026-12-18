@@ -195,6 +195,7 @@ def test_try_mark_review_notification_is_conditional(monkeypatch):
             conn,
             note_id=int(note["id"]),
             review_id=int(note["review_id"]),
+            admin_id=int(note["admin_id"]),
             fingerprint=note["fingerprint"],
             review_ts=int(note["review_ts"]),
         )
@@ -202,6 +203,7 @@ def test_try_mark_review_notification_is_conditional(monkeypatch):
             conn,
             note_id=int(note["id"]),
             review_id=int(note["review_id"]),
+            admin_id=int(note["admin_id"]),
             fingerprint=note["fingerprint"],
             review_ts=int(note["review_ts"]),
         )

@@ -506,6 +506,28 @@ def _review_submit_keyboard(lang: str, query_id: int, rating: int) -> InlineKeyb
     )
 
 
+async def _finish_review_cleanup(
+    bot: Bot, key: tuple[int, int], payload: dict
+) -> None:
+    """Drop cleanup metadata only after keyboard restoration succeeds."""
+    draft_id = payload.get("draft_id")
+    try:
+        restored = await _restore_review_controls(bot, key[0], key[1], payload)
+    except Exception:
+        log.warning(
+            "review control restore failed chat=%s user=%s",
+            key[0],
+            key[1],
+            exc_info=True,
+        )
+        return
+    if not restored:
+        return
+    current = _pending_review.get(key)
+    if current is not None and current.get("draft_id") == draft_id:
+        _pending_review.pop(key, None)
+
+
 async def _pending_review_ready(bot: Bot, message: Message) -> dict | None:
     key = _ask_key(message)
     if key is None:
@@ -513,21 +535,13 @@ async def _pending_review_ready(bot: Bot, message: Message) -> dict | None:
     payload = _pending_review.get(key)
     if payload is None:
         return None
+    if payload.get("cleanup_only"):
+        await _finish_review_cleanup(bot, key, payload)
+        return None
     started = float(payload.get("started", 0))
     if time.monotonic() - started > _ASK_PENDING_SECONDS:
-        draft_id = payload.get("draft_id")
-        try:
-            await _restore_review_controls(bot, key[0], key[1], payload)
-        except Exception:
-            log.warning(
-                "expired review restore failed chat=%s user=%s",
-                key[0],
-                key[1],
-                exc_info=True,
-            )
-        current = _pending_review.get(key)
-        if current is not None and current.get("draft_id") == draft_id:
-            _pending_review.pop(key, None)
+        payload["cleanup_only"] = True
+        await _finish_review_cleanup(bot, key, payload)
         return None
     return payload
 
@@ -536,6 +550,8 @@ def _review_draft_valid(
     payload: dict | None, *, query_id: int, rating: int | None = None
 ) -> bool:
     if payload is None:
+        return False
+    if payload.get("cleanup_only"):
         return False
     if int(payload.get("query_id", -1)) != query_id:
         return False
@@ -598,17 +614,18 @@ def _review_slot_allows_restore(key: tuple[int, int], payload: dict) -> bool:
 
 async def _restore_review_controls(
     bot: Bot, chat_id: int, user_id: int, payload: dict
-) -> None:
+) -> bool:
     """Put Rate / Wrong source back on the answer and drop leftover control keyboards."""
     key = (chat_id, user_id)
     query_id = int(payload["query_id"])
     row = await _db(db.get_query_for_review, conn, query_id, user_id)
     lang = await _lang_for(user_id)
     if not _review_slot_allows_restore(key, payload):
-        return
+        return False
     wrong = reviews.wrong_source_eligible(row) if row else bool(payload.get("wrong_source"))
     markup = _answer_action_keyboard(lang, query_id=query_id, show_wrong_source=wrong)
     answer_mid = payload.get("answer_message_id")
+    answer_ok = answer_mid is None
     if answer_mid is not None:
         try:
             await bot.edit_message_reply_markup(
@@ -616,20 +633,22 @@ async def _restore_review_controls(
                 message_id=int(answer_mid),
                 reply_markup=markup,
             )
+            answer_ok = True
         except TelegramBadRequest:
-            pass
+            answer_ok = False
     for field in ("prompt_message_id", "confirm_message_id"):
         mid = payload.get(field)
         if mid is None or (answer_mid is not None and int(mid) == int(answer_mid)):
             continue
         if not _review_slot_allows_restore(key, payload):
-            return
+            return answer_ok
         try:
             await bot.edit_message_reply_markup(
                 chat_id=chat_id, message_id=int(mid), reply_markup=None
             )
         except TelegramBadRequest:
             pass
+    return answer_ok
 
 
 async def _release_pending_review(bot: Bot | None, key: tuple[int, int] | None) -> bool:
@@ -638,22 +657,10 @@ async def _release_pending_review(bot: Bot | None, key: tuple[int, int] | None) 
     payload = _pending_review.get(key)
     if payload is None:
         return False
-    draft_id = payload.get("draft_id")
+    payload["cleanup_only"] = True
     if bot is not None:
-        try:
-            await _restore_review_controls(bot, key[0], key[1], payload)
-        except Exception:
-            log.warning(
-                "review control restore failed chat=%s user=%s",
-                key[0],
-                key[1],
-                exc_info=True,
-            )
-    current = _pending_review.get(key)
-    if current is not None and current.get("draft_id") == draft_id:
-        _pending_review.pop(key, None)
-        return True
-    return False
+        await _finish_review_cleanup(bot, key, payload)
+    return True
 
 
 def _arm_pending_review(
@@ -1404,12 +1411,7 @@ async def cmd_cancel(message: Message, bot: Bot) -> None:
         had_pending = _pending_ask.pop(key, None) is not None
         had_pending = _pending_similar.pop(key, None) is not None or had_pending
         n = _cancel_in_flight(key)
-        try:
-            had_pending = await _release_pending_review(bot, key) or had_pending
-        except Exception:
-            log.warning("release pending review on /cancel failed", exc_info=True)
-            had_pending = key in _pending_review or had_pending
-            _pending_review.pop(key, None)
+        had_pending = await _release_pending_review(bot, key) or had_pending
     if n or had_pending:
         await message.reply(i18n.t(lang, "search_cancelled"))
     else:
@@ -2038,14 +2040,18 @@ async def _flush_review_notifications(bot: Bot) -> None:
     pending = await _db(db.pending_review_notifications, conn)
     for note in pending:
         note_id = int(note["id"])
-        admin_id = int(note["admin_id"])
-        if admin_id not in config.ADMIN_USER_IDS:
+        snap_admin_id = int(note["admin_id"])
+        if snap_admin_id not in config.ADMIN_USER_IDS:
             await _db(db.discard_review_notification, conn, note_id)
             continue
         fresh = await _db(db.get_pending_review_notification, conn, note_id)
         if fresh is None or not db.review_notification_matches_review(fresh):
             if fresh is not None:
                 await _db(db.discard_review_notification, conn, note_id)
+            continue
+        admin_id = int(fresh["admin_id"])
+        if admin_id != snap_admin_id or admin_id not in config.ADMIN_USER_IDS:
+            await _db(db.discard_review_notification, conn, note_id)
             continue
         lang = await _lang_for(int(fresh["user_id"]))
         visible = await _sources_visible_to(
@@ -2068,6 +2074,7 @@ async def _flush_review_notifications(bot: Bot) -> None:
                 conn,
                 note_id=note_id,
                 review_id=int(fresh["review_id"]),
+                admin_id=admin_id,
                 fingerprint=str(fresh["fingerprint"]),
                 review_ts=int(fresh["review_ts"]),
             )
@@ -2079,10 +2086,17 @@ async def _notify_status(bot: Bot, key: str, **kwargs) -> None:
         await _dm_admin(bot, uid, i18n.t(lang, key, **kwargs))
 
 
+async def _background_flush_review_notifications(bot: Bot) -> None:
+    try:
+        await _flush_review_notifications(bot)
+    except Exception:
+        log.exception("background review notification flush failed")
+
+
 async def _on_startup(bot: Bot) -> None:
     log.info("bot is starting")
     await _db(index.warn_stale_embeddings, conn)
-    await _flush_review_notifications(bot)
+    asyncio.create_task(_background_flush_review_notifications(bot))
     await _notify_status(bot, "bot_starting")
     loop = asyncio.get_running_loop()
     loop.set_exception_handler(logconfig.asyncio_handler)

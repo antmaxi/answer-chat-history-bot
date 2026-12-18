@@ -919,15 +919,22 @@ def try_mark_review_notification_sent(
     *,
     note_id: int,
     review_id: int,
+    admin_id: int,
     fingerprint: str,
     review_ts: int,
 ) -> bool:
     with conn:
         cur = conn.execute(
             """UPDATE review_notifications SET sent = 1
-               WHERE id = ? AND sent = 0 AND review_id = ?
+               WHERE id = ? AND sent = 0 AND review_id = ? AND admin_id = ?
                  AND fingerprint = ? AND review_ts = ?""",
-            (int(note_id), int(review_id), fingerprint, int(review_ts)),
+            (
+                int(note_id),
+                int(review_id),
+                int(admin_id),
+                fingerprint,
+                int(review_ts),
+            ),
         )
         return cur.rowcount > 0
 
