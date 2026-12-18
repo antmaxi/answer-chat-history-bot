@@ -8,7 +8,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 from aiogram import Bot
-from aiogram.types import Update
+from aiogram.methods import EditMessageReplyMarkup, SendMessage
+from aiogram.types import Message, Update
 
 from answerbot import answer, config, db, i18n, logconfig
 
@@ -441,3 +442,131 @@ def test_comment_confirmation_binds_only_the_same_draft(bot_module):
     assert bot._pending_review[key].get("confirm_message_id") is None
     assert bot._pending_review[key]["rating"] == 2
 
+
+
+def test_pick_zero_skip_comment_and_submit_without_qa(bot_module, monkeypatch):
+    bot = bot_module
+    monkeypatch.setattr(config, "QUERY_LOG", True)
+    monkeypatch.setattr(config, "ADMIN_USER_IDS", {99})
+    monkeypatch.setattr(bot, "_sources_visible_to", AsyncMock(return_value=True))
+    dm = AsyncMock(return_value=True)
+    monkeypatch.setattr(bot, "_dm_admin", dm)
+    qid = db.log_query(
+        bot.conn,
+        question="original question",
+        chat_ids=[-100123],
+        window_ids=[1],
+        cited_ids=[1],
+        latency_ms=1,
+        model="m",
+        user_id=12,
+        answer="original answer",
+    )
+    assert qid is not None
+    answer_message = _review_callback("", 50)["message"]
+
+    async def telegram_response(_bot, method, **kwargs):
+        if isinstance(method, SendMessage):
+            mid = 60 if method.text == i18n.t("en", "rate_comment_prompt") else 61
+            return Message.model_validate({**answer_message, "message_id": mid})
+        return True
+
+    session = AsyncMock(side_effect=telegram_response)
+    telegram = Bot("123:token", session=session)
+
+    async def run():
+        async def press(update_id, data, message_id):
+            update = Update.model_validate(
+                {"update_id": update_id, "callback_query": _review_callback(data, message_id)}
+            )
+            await bot.dp.feed_update(telegram, update)
+
+        await press(1, f"rate:{qid}", 50)
+        picker, = [
+            call.args[1].reply_markup
+            for call in session.await_args_list
+            if isinstance(call.args[1], EditMessageReplyMarkup)
+        ]
+        assert [b.text for b in _buttons(picker) if b.text.isdigit()] == list("012345")
+
+        await press(2, f"rate:{qid}:0", 50)
+        prompt = next(
+            call.args[1] for call in session.await_args_list if isinstance(call.args[1], SendMessage)
+        )
+        assert f"rev:save:{qid}:0:0" in [b.callback_data for b in _buttons(prompt.reply_markup)]
+        assert db.review_count(bot.conn) == 0
+
+        comment = Message.model_validate(
+            {
+                **answer_message,
+                "message_id": 70,
+                "from": _review_callback("", 50)["from"],
+                "text": "comment later withdrawn",
+                "reply_to_message": {**answer_message, "message_id": 60},
+            },
+            context={"bot": telegram},
+        )
+        assert await bot._consume_pending_review(comment)
+        assert session.await_args.args[1].text == i18n.t("en", "rate_comment_received")
+
+        await press(3, f"rev:skip:{qid}:0", 61)
+        assert session.await_args.args[1].text == i18n.t("en", "rate_skip_comment")
+        assert db.review_count(bot.conn) == 0
+        await press(4, f"rev:save:{qid}:0:0", 60)
+
+    asyncio.run(run())
+
+    row, = db.list_reviews(bot.conn)
+    assert (row["rating"], row["comment"], row["include_qa"]) == (0, None, 0)
+    dm.assert_awaited_once()
+    _, admin_id, text = dm.await_args.args
+    assert admin_id == 99
+    assert "rating 0/5" in text
+    assert "original question" not in text and "original answer" not in text
+
+
+def test_expired_review_reply_restores_actions_without_consuming_text(bot_module, monkeypatch):
+    bot = bot_module
+    monkeypatch.setattr(config, "QUERY_LOG", True)
+    key = (-100123, 12)
+    qid = db.log_query(
+        bot.conn,
+        question="Q",
+        chat_ids=[key[0]],
+        window_ids=[1],
+        cited_ids=[1],
+        latency_ms=1,
+        model="m",
+        user_id=key[1],
+        answer="A",
+    )
+    assert qid is not None
+    bot._pending_review[key] = {
+        "query_id": qid,
+        "rating": 5,
+        "started": time.monotonic() - bot._ASK_PENDING_SECONDS - 1,
+        "draft_id": 1,
+        "answer_message_id": 50,
+        "prompt_message_id": 60,
+    }
+    edit = AsyncMock()
+    reply = SimpleNamespace(
+        bot=SimpleNamespace(edit_message_reply_markup=edit),
+        chat=SimpleNamespace(id=key[0]),
+        from_user=SimpleNamespace(id=key[1]),
+        reply_to_message=SimpleNamespace(message_id=60),
+        text="late reply",
+        reply=AsyncMock(),
+    )
+
+    assert asyncio.run(bot._consume_pending_review(reply)) is False
+
+    assert key not in bot._pending_review
+    reply.reply.assert_not_awaited()
+    assert db.review_count(bot.conn) == 0
+    answer_edit, prompt_edit = [call.kwargs for call in edit.await_args_list]
+    assert (answer_edit["chat_id"], answer_edit["message_id"]) == (key[0], 50)
+    assert {b.callback_data for b in _buttons(answer_edit["reply_markup"])} == {
+        f"rate:{qid}", f"miss:{qid}"
+    }
+    assert prompt_edit == {"chat_id": key[0], "message_id": 60, "reply_markup": None}

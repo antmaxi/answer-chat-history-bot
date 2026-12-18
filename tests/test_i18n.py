@@ -27,11 +27,13 @@ class TestStrings:
         for lang in ("ru", "en"):
             text = i18n.t(lang, "help")
             assert "/stats" not in text
+            assert "/reviews" not in text
             assert "/reindex" not in text
             assert "/who" not in text
             assert "/settings" in text
             assert "/info" in text
             assert "/cancel" in text
+            assert "/reviews <n>" in i18n.t(lang, "help_admin")
         assert "FAQ" in i18n.t("en", "help")
         assert "FAQ" in i18n.t("ru", "help")
         assert "/stats" in i18n.t("en", "help_admin")

@@ -155,3 +155,106 @@ def test_reviews_hide_source_the_admin_cannot_search(bot_module, monkeypatch):
     assert "not in" in outsider_text
     assert "SECRET" in insider_text
 
+
+
+@pytest.mark.parametrize(
+    ("user_id", "args", "reply_key"),
+    [(12, None, "admins_only"), (99, "0", "reviews_usage")],
+)
+def test_reviews_rejects_request_before_reading_reviews(
+    bot_module, monkeypatch, user_id, args, reply_key
+):
+    bot = bot_module
+    monkeypatch.setattr(bot, "_ensure_member", AsyncMock(return_value=True))
+    monkeypatch.setattr(bot, "_cancel_pending_ask", AsyncMock())
+    read_db = AsyncMock()
+    monkeypatch.setattr(bot, "_db", read_db)
+    user_message = SimpleNamespace(
+        chat=SimpleNamespace(id=user_id, type=ChatType.PRIVATE),
+        from_user=SimpleNamespace(id=user_id),
+        reply=AsyncMock(),
+    )
+
+    asyncio.run(bot.cmd_reviews(user_message, SimpleNamespace(args=args), SimpleNamespace()))
+
+    user_message.reply.assert_awaited_once_with(i18n.t("en", reply_key))
+    read_db.assert_not_awaited()
+
+
+def test_reviews_group_dm_failure_does_not_expose_reviews(bot_module, monkeypatch):
+    bot = bot_module
+    qid = db.log_query(
+        bot.conn,
+        question="private question",
+        chat_ids=[-100123],
+        window_ids=[1],
+        cited_ids=[],
+        latency_ms=1,
+        model="m",
+        user_id=12,
+        answer="private answer",
+    )
+    assert qid is not None
+    assert db.save_review(bot.conn, query_id=qid, user_id=12, rating=0)
+    monkeypatch.setattr(bot, "_ensure_member", AsyncMock(return_value=True))
+    monkeypatch.setattr(bot, "_sources_visible_to", AsyncMock(return_value=True))
+    dm = AsyncMock(return_value=False)
+    monkeypatch.setattr(bot, "_dm_admin", dm)
+    group_message = SimpleNamespace(
+        chat=SimpleNamespace(id=-100123, type=ChatType.SUPERGROUP),
+        from_user=SimpleNamespace(id=99),
+        reply=AsyncMock(),
+    )
+    telegram = SimpleNamespace()
+
+    asyncio.run(bot.cmd_reviews(group_message, SimpleNamespace(args=None), telegram))
+
+    dm.assert_awaited_once()
+    assert dm.await_args.args[:2] == (telegram, 99)
+    assert "private answer" in dm.await_args.args[2]
+    group_message.reply.assert_awaited_once_with(i18n.t("en", "reviews_dm_failed"))
+
+
+def test_review_notification_retries_only_undelivered_current_admins(bot_module, monkeypatch):
+    bot = bot_module
+    qid = db.log_query(
+        bot.conn,
+        question="private question",
+        chat_ids=[-100123],
+        window_ids=[1],
+        cited_ids=[],
+        latency_ms=1,
+        model="m",
+        user_id=12,
+        answer="private answer",
+    )
+    assert qid is not None
+    assert db.save_review(
+        bot.conn,
+        query_id=qid,
+        user_id=12,
+        rating=5,
+        comment="useful",
+        include_qa=False,
+        notify_admin_ids=[7, 99, 100],
+    )
+    monkeypatch.setattr(config, "ADMIN_USER_IDS", {99, 100})
+    monkeypatch.setattr(bot, "_sources_visible_to", AsyncMock(return_value=True))
+    dm = AsyncMock(side_effect=[False, True, True])
+    monkeypatch.setattr(bot, "_dm_admin", dm)
+    telegram = SimpleNamespace()
+
+    async def run():
+        await bot._flush_review_notifications(telegram)
+        assert [row["admin_id"] for row in db.pending_review_notifications(bot.conn)] == [99]
+        await bot._flush_review_notifications(telegram)
+        assert db.pending_review_notifications(bot.conn) == []
+        await bot._flush_review_notifications(telegram)
+
+    asyncio.run(run())
+
+    assert [call.args[1] for call in dm.await_args_list] == [99, 100, 99]
+    for call in dm.await_args_list:
+        text = call.args[2]
+        assert "rating 5/5" in text and "useful" in text
+        assert "private question" not in text and "private answer" not in text

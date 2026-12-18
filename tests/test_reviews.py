@@ -210,3 +210,94 @@ def test_try_mark_review_notification_is_conditional(monkeypatch):
     finally:
         conn.close()
 
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [("   ", 20), (" 1 ", 1), ("100", 100), ("101", 100)],
+)
+def test_parse_reviews_limit_boundaries(args, expected):
+    assert reviews.parse_reviews_limit(args) == expected
+
+
+@pytest.mark.parametrize("args", ["0", "-1", "1.5", "1 2"])
+def test_parse_reviews_limit_rejects_invalid_numbers(args):
+    with pytest.raises(ValueError):
+        reviews.parse_reviews_limit(args)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (None, None),
+        ("[]", []),
+        ('[-1001, "-1002"]', [-1001, -1002]),
+        ("[-1001,", None),
+        ('{"chat_id": -1001}', None),
+        ("[-1001, null]", None),
+    ],
+)
+def test_source_chat_ids_distinguishes_unknown_from_empty(raw, expected):
+    assert reviews.source_chat_ids(raw) == expected
+
+
+@pytest.mark.parametrize(
+    ("cited_ids", "abstain", "expected"),
+    [("[1]", 0, True), ("[1]", 1, False), ("[]", 0, False), ("invalid", 0, False)],
+)
+def test_wrong_source_requires_citations_and_a_non_abstaining_answer(
+    cited_ids, abstain, expected
+):
+    row = {"cited_ids": cited_ids, "abstain": abstain}
+    assert reviews.wrong_source_eligible(row) is expected
+
+
+@pytest.mark.parametrize(
+    ("rating", "logging_enabled", "saved"),
+    [(0, True, True), (5, True, True), (-1, True, False), (6, True, False), (3, False, False)],
+)
+def test_save_review_enforces_rating_bounds_and_logging(
+    monkeypatch, rating, logging_enabled, saved
+):
+    monkeypatch.setattr(config, "QUERY_LOG", True)
+    conn = db.connect(":memory:")
+    try:
+        qid = db.log_query(
+            conn,
+            question="Q",
+            chat_ids=[-1],
+            window_ids=[],
+            cited_ids=[],
+            latency_ms=1,
+            model="m",
+            user_id=1,
+            answer="A",
+        )
+        assert qid is not None
+        monkeypatch.setattr(config, "QUERY_LOG", logging_enabled)
+        assert db.save_review(
+            conn, query_id=qid, user_id=1, rating=rating, notify_admin_ids=[9, 9]
+        ) is saved
+
+        assert [row["rating"] for row in db.list_reviews(conn)] == ([rating] if saved else [])
+        assert [note["admin_id"] for note in db.pending_review_notifications(conn)] == (
+            [9] if saved else []
+        )
+    finally:
+        conn.close()
+
+
+def test_format_admin_dm_caps_long_notification():
+    text = reviews.format_admin_dm(
+        "en",
+        query_id=7,
+        user_id=3,
+        question="unused question",
+        answer="unused answer",
+        rating=0,
+        comment="x" * 5000,
+        include_qa=False,
+    )
+    assert "rating 0/5" in text
+    assert len(text) <= reviews.MAX_LEN
+    assert text.endswith("…")
